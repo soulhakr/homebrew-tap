@@ -15,11 +15,18 @@ jobs:
 
       - name: Check for new release
         id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          RELEASE=$(curl -s "https://api.github.com/repos/earendil-works/pi/releases/latest")
-          LATEST_TAG=$(echo "$RELEASE" | jq -r '.tag_name')
+          RELEASE=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/earendil-works/pi/releases/latest")
+          LATEST_TAG=$(echo "$RELEASE" | jq -er '.tag_name')
           LATEST_VERSION="${LATEST_TAG#v}"
-          CURRENT_VERSION=$(grep -oP '(?<=version ")[\d.]+' Casks/pi.rb | head -1)
+          if ! [[ "$LATEST_VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "::error::Unexpected release tag '$LATEST_TAG' (parsed version '$LATEST_VERSION')"
+            exit 1
+          fi
+          CURRENT_VERSION=$(sed -nE 's/^[[:space:]]*version "([^"]*)".*/\1/p' Casks/pi.rb | head -1)
 
           echo "latest=$LATEST_VERSION" >> $GITHUB_OUTPUT
           echo "current=$CURRENT_VERSION" >> $GITHUB_OUTPUT
@@ -37,9 +44,15 @@ jobs:
         id: sha
         run: |
           VERSION="${{ steps.release.outputs.latest }}"
-          SUMS=$(curl -sL "https://github.com/earendil-works/pi/releases/download/v${VERSION}/SHA256SUMS")
+          SUMS=$(curl -fsSL "https://github.com/earendil-works/pi/releases/download/v${VERSION}/SHA256SUMS")
           ARM64_SHA=$(echo "$SUMS" | grep 'pi-darwin-arm64' | awk '{print $1}')
           X64_SHA=$(echo "$SUMS" | grep 'pi-darwin-x64' | awk '{print $1}')
+          for SHA in "$ARM64_SHA" "$X64_SHA"; do
+            if ! [[ "$SHA" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Missing or malformed SHA256 for v${VERSION} (got '$SHA')"
+              exit 1
+            fi
+          done
           echo "arm64_sha=$ARM64_SHA" >> $GITHUB_OUTPUT
           echo "x64_sha=$X64_SHA" >> $GITHUB_OUTPUT
 
@@ -61,19 +74,24 @@ jobs:
               content = f.read()
 
           # Update version
-          content = re.sub(r'version "[\d.]+"', f'version "{version}"', content)
+          content = re.sub(r'version "[^"]*"', f'version "{version}"', content)
 
           # Update sha256 values keyed by arch suffix for precision
           content = re.sub(
-              r'(pi-darwin-arm64\.tar\.gz"\n\s+sha256 ")[0-9a-f]{64}',
+              r'(pi-darwin-arm64\.tar\.gz"\n\s+sha256 ")[^"]*',
               lambda m: m.group(1) + arm64_sha,
               content
           )
           content = re.sub(
-              r'(pi-darwin-x64\.tar\.gz"\n\s+sha256 ")[0-9a-f]{64}',
+              r'(pi-darwin-x64\.tar\.gz"\n\s+sha256 ")[^"]*',
               lambda m: m.group(1) + x64_sha,
               content
           )
+
+          for expected in (f'version "{version}"',
+                           f'sha256 "{arm64_sha}"',
+                           f'sha256 "{x64_sha}"'):
+              assert expected in content, f"substitution failed: {expected} not in Casks/pi.rb"
 
           with open("Casks/pi.rb", "w") as f:
               f.write(content)
