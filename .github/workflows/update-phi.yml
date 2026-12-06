@@ -15,18 +15,29 @@ jobs:
 
       - name: Check for version change on main
         id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           # Get latest commit SHA on main
-          LATEST_SHA=$(curl -s "https://api.github.com/repos/SingularityCoding/phi/commits/main" | jq -r '.sha')
+          COMMIT=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/SingularityCoding/phi/commits/main")
+          LATEST_SHA=$(echo "$COMMIT" | jq -er '.sha')
+          if ! [[ "$LATEST_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Unexpected commit SHA '$LATEST_SHA'"
+            exit 1
+          fi
 
-          # Read version from pyproject.toml at HEAD
-          LATEST_VERSION=$(curl -sL "https://raw.githubusercontent.com/SingularityCoding/phi/main/pyproject.toml" \
-            | grep '^version' | head -1 | grep -oP '"\K[^"]+'
-          )
+          # Read version from pyproject.toml at the commit we just resolved
+          PYPROJECT=$(curl -fsSL "https://raw.githubusercontent.com/SingularityCoding/phi/${LATEST_SHA}/pyproject.toml")
+          LATEST_VERSION=$(echo "$PYPROJECT" | sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' | head -1)
+          if ! [[ "$LATEST_VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "::error::Unexpected version '$LATEST_VERSION' in pyproject.toml"
+            exit 1
+          fi
 
           # Read current values from formula
-          CURRENT_VERSION=$(grep -oP '(?<=version ")[\d.]+' Formula/phi.rb | head -1)
-          CURRENT_SHA=$(grep -oP '(?<=archive/)[0-9a-f]{40}' Formula/phi.rb | head -1)
+          CURRENT_VERSION=$(sed -nE 's/^[[:space:]]*version "([^"]*)".*/\1/p' Formula/phi.rb | head -1)
+          CURRENT_SHA=$(grep -oE 'archive/[0-9a-f]{40}' Formula/phi.rb | head -1 | cut -d/ -f2)
 
           echo "latest_sha=$LATEST_SHA"         >> $GITHUB_OUTPUT
           echo "latest_version=$LATEST_VERSION" >> $GITHUB_OUTPUT
@@ -46,9 +57,13 @@ jobs:
         id: sha
         run: |
           SHA="${{ steps.check.outputs.latest_sha }}"
-          curl -sL "https://github.com/SingularityCoding/phi/archive/${SHA}.tar.gz" -o /tmp/phi.tar.gz
+          curl -fsSL "https://github.com/SingularityCoding/phi/archive/${SHA}.tar.gz" -o /tmp/phi.tar.gz
           SHA256=$(sha256sum /tmp/phi.tar.gz | awk '{print $1}')
           rm /tmp/phi.tar.gz
+          if ! [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Missing or malformed SHA256 (got '$SHA256')"
+            exit 1
+          fi
           echo "sha256=$SHA256" >> $GITHUB_OUTPUT
 
       - name: Update Formula/phi.rb
@@ -72,10 +87,15 @@ jobs:
           content = re.sub(r'(archive/)[0-9a-f]{40}', rf'\g<1>{commit}', content)
 
           # Update version
-          content = re.sub(r'version "[\d.]+"', f'version "{version}"', content)
+          content = re.sub(r'version "[^"]*"', f'version "{version}"', content)
 
           # Update sha256
-          content = re.sub(r'sha256 "[0-9a-f]{64}"', f'sha256 "{sha256}"', content)
+          content = re.sub(r'sha256 "[^"]*"', f'sha256 "{sha256}"', content)
+
+          for expected in (f'archive/{commit}.tar.gz',
+                           f'version "{version}"',
+                           f'sha256 "{sha256}"'):
+              assert expected in content, f"substitution failed: {expected} not in Formula/phi.rb"
 
           with open("Formula/phi.rb", "w") as f:
               f.write(content)
